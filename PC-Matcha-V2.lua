@@ -481,7 +481,7 @@ local function paint(c) shaft.Color, head.Color, label.Color = c, c, c end
 paint(cfg.color)
 head.Filled = true
 label.Outline = true
-label.FontSize = 18
+label.Size = 18
 -- Matcha Drawing transparency value; adjust both together to taste.
 shaft.Transparency, head.Transparency = 0.65, 0.65
 shaft.ZIndex, head.ZIndex, label.ZIndex = 10, 11, 11
