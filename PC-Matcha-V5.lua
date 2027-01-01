@@ -838,11 +838,15 @@ local function visible(o)
     return false
 end
 
--- All three expected captions fit in the short string itself. Ignore longer
+-- The expected captions fit in the short string itself. Ignore longer
 -- strings so the calibration never has to follow an unverified pointer.
+local CLOSE_X = string.char(195, 151) -- UTF-8 multiplication sign on the close button
 local function textAt(address)
     local n = memory_read("int", address + 16)
     if not n or n < 1 or n > 15 then return nil end
+    if n == 2 and memory_read("byte", address) == 195 and memory_read("byte", address + 1) == 151 then
+        return CLOSE_X
+    end
     local out = {}
     for i = 1, n do
         local c = memory_read("byte", address + i - 1)
@@ -872,12 +876,54 @@ local function caption(button, results)
     return text and text:lower()
 end
 
--- Play again closes Results. Only try the underlying Rematch control
--- after a click and only if the previous bot round is still over.
+local function openCollection()
+    local panel = gui:FindFirstChild("Collection")
+    if panel and visible(panel) then return panel end
+    return nil
+end
+
+-- The Roll action above Play again opens Collection. Its close button has
+-- an unreliable Name in Matcha, so require a unique, visible close caption.
+local function shopClose(panel, results)
+    local store, sheet = panel:FindFirstChild("Storefront"), panel:FindFirstChild("Sheet")
+    local buttons, layer
+    if visible(store) then
+        if round.closedStore then return nil end
+        -- Storefront builds its contents on demand. Limit scans to that panel.
+        if round.storeAddr ~= store.Address or tick() >= (round.rescanAt or 0) then
+            round.storeAddr, round.rescanAt, round.storeButtons = store.Address, tick() + 2, {}
+            for _, c in ipairs(store:GetDescendants()) do
+                if c.ClassName == "TextButton" then table.insert(round.storeButtons, c) end
+            end
+        end
+        buttons, layer = round.storeButtons, "closeStore"
+    elseif visible(sheet) and not visible(panel:FindFirstChild("Inventory"))
+        and not visible(panel:FindFirstChild("Masteries")) then
+        if round.closedSheet then return nil end
+        buttons, layer = sheet:GetChildren(), "closeSheet"
+    else
+        return nil
+    end
+    local found
+    for _, c in ipairs(buttons) do
+        if c.ClassName == "TextButton" and visible(c) then
+            local text = caption(c, results)
+            if text == CLOSE_X or text == "close" then
+                if found then return nil end
+                found = c
+            end
+        end
+    end
+    return found, layer
+end
+
+-- Never click through Collection, even if the underlying result stays visible.
 local function replayButton()
     local win = gui:FindFirstChild("WinRewards")
     local results = win and win:FindFirstChild("Results")
     if not results then return nil end
+    local panel = openCollection()
+    if panel then return shopClose(panel, results) end
     if visible(results) then
         local found
         for _, c in ipairs(results:GetChildren()) do
@@ -886,13 +932,15 @@ local function replayButton()
                 found = c
             end
         end
-        return found
-    elseif round and round.clicks > 0 then
+        return found, "play"
+    elseif round and (round.clicks > 0 or round.closedSheet or round.closedStore) then
         local stage = board.Parent
         local after = stage and stage:FindFirstChild("PostMatch")
         local actions = after and after:FindFirstChild("Actions")
         local c = actions and actions:FindFirstChild("Rematch")
-        if c and c.ClassName == "TextButton" and visible(c) and caption(c, results) == "rematch" then return c end
+        if c and c.ClassName == "TextButton" and visible(c) and caption(c, results) == "rematch" then
+            return c, "rematch"
+        end
     end
     return nil
 end
@@ -920,15 +968,25 @@ end
 -- Matcha can return a fresh wrapper on each lookup. Track the address and
 -- rectangle so a moving, replaced or hidden button cannot inherit a click.
 local function replaySpot()
-    local button = replayButton()
+    local button, action = replayButton()
     if not button then return nil end
     local p, z = button.AbsolutePosition, button.AbsoluteSize
     if not p or not z or z.X < 10 or z.Y < 10 then return nil end
     local cam = workspace and workspace.CurrentCamera
     local view = cam and cam.ViewportSize
     if not view or not (p.X >= 0 and p.Y >= 0 and p.X + z.X <= view.X and p.Y + z.Y <= view.Y) then return nil end
-    local spot = button.Address .. ":" .. floor(p.X) .. "," .. floor(p.Y) .. "," .. floor(z.X) .. "," .. floor(z.Y)
-    return spot, p, z
+    if action == "play" then
+        local nextStep = button.Parent and button.Parent:FindFirstChild("NextStep")
+        if visible(nextStep) then
+            local a, b = nextStep.AbsolutePosition, nextStep.AbsoluteSize
+            if not a or not b then return nil end
+            if a.X < p.X + z.X and a.X + b.X > p.X and a.Y < p.Y + z.Y and a.Y + b.Y > p.Y then
+                return nil
+            end
+        end
+    end
+    local spot = action .. ":" .. button.Address .. ":" .. floor(p.X) .. "," .. floor(p.Y) .. "," .. floor(z.X) .. "," .. floor(z.Y)
+    return spot, p, z, action
 end
 
 local function replayStep()
@@ -941,10 +999,13 @@ local function replayStep()
         round = { bot = bot, clicks = 0, at = tick() + between(1.5, 3) }
     end
     if acting then return "Auto replay: waiting for the mouse" end
-    if menuOpen then return "Auto replay: close this menu (End) to continue" end
-    if not isrbxactive() then return "Auto replay: click into Roblox" end
+    if menuOpen or not isrbxactive() then
+        round.spot = nil
+        return menuOpen and "Auto replay: close this menu (End) to continue" or "Auto replay: click into Roblox"
+    end
     local left = round.at - tick()
-    if left > 0 then
+    -- Dismiss a blocking shop during the retry countdown without shortening it.
+    if left > 0 and not (round.clicks > 0 and visOffset and openCollection()) then
         if round.clicks == 0 then return "Auto replay: starting a new round" end
         return string.format("Auto replay: waiting for the round, trying again in %d s", math.ceil(left))
     end
@@ -955,26 +1016,40 @@ local function replayStep()
             return "Auto replay: can't read the screen"
         end
     end
-    local spot, p, z = replaySpot()
+    local spot, p, z, action = replaySpot()
     if not spot then
         round.spot = nil
+        if openCollection() then return "Auto replay: waiting for the shop to close" end
         return "Auto replay: waiting for Play again or Rematch"
     end
     if spot ~= round.spot then round.spot, round.spotAt = spot, tick() end
+    local closing = action == "closeStore" or action == "closeSheet"
     if tick() - round.spotAt < 0.6 or ismouse1pressed() or ismouse2pressed() then
-        return "Auto replay: starting a new round"
+        return closing and "Auto replay: waiting for the shop to settle" or "Auto replay: starting a new round"
     end
 
     acting, round.spot = true, nil
     local mine = round
     task.spawn(function()
         local ok, err = pcall(function()
-            if not mayReplay(mine) then return end
-            glide(p.X + z.X * between(0.3, 0.7), p.Y + z.Y * between(0.35, 0.65))
-            gap(0.05, 0.2)
             if not mayReplay(mine) or replaySpot() ~= spot then return end
-            local retry = max(4, min(60, tonumber(cfg.retry) or 8))
-            mine.clicks, mine.at = mine.clicks + 1, tick() + retry
+            -- Stay clear of Roll above Play again. Wait for hover animations
+            -- even with Human timing off, then re-read the whole target.
+            local x, y = p.X + z.X * 0.5, p.Y + z.Y * (action == "play" and 0.62 or 0.5)
+            glide(x, y)
+            task.wait(0.25)
+            if not mayReplay(mine) or replaySpot() ~= spot then return end
+            if abs(mouse.X - x) > min(8, z.X * 0.2) or abs(mouse.Y - y) > min(8, z.Y * 0.2) then return end
+            if closing then
+                -- Storefront may close back to Sheet. Dismiss each at most
+                -- once per replay attempt, and never count it as a replay.
+                if action == "closeStore" then mine.closedStore = true else mine.closedSheet = true end
+                mine.at = max(mine.at, tick() + 0.75)
+            else
+                local retry = max(4, min(60, tonumber(cfg.retry) or 8))
+                mine.clicks, mine.at = mine.clicks + 1, tick() + retry
+                mine.closedStore, mine.closedSheet, mine.storeAddr, mine.storeButtons = nil, nil, nil, nil
+            end
             replayOwnsMouse = true
             mouse1press()
             task.wait(between(0.03, 0.08))
@@ -986,7 +1061,7 @@ local function replayStep()
         end
         acting = false
     end)
-    return "Auto replay: starting a new round"
+    return closing and "Auto replay: closing the shop" or "Auto replay: starting a new round"
 end
 
 local function step()
